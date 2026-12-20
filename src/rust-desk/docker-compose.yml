@@ -1,0 +1,79 @@
+# RustDesk Server 1.1.16 TOS 7 Docker application (#1039).
+# Official upstream image (rustdesk/rustdesk-server-s6 on Docker Hub),
+# version-pinned to the 1.1.16 tag for amd64 and arm64 (verified from the
+# Docker Hub API and the registry API 2026-12-20: amd64 11,395,933 B,
+# arm64 11,091,801 B, index digest
+# sha256:5974cd791a5aca6fbf01a167b37e7427db1d136e95b2710c33a34fdc9fea724c),
+# not latest. The image is bundled unmodified. RustDesk Server is
+# AGPL-3.0 (upstream LICENSE bundled verbatim as upstream-LICENSE.txt).
+# It is a self-hosted remote desktop backend: hbbs (ID/rendezvous
+# server) plus hbbr (relay server) in a single container.
+# IMAGE CHOICE (see research/terramaster-apps-1039.md §1/§3): the pool
+# named rustdesk/rustdesk-server (classic), but classic is FROM scratch
+# with only the two binaries, no entrypoint/cmd/shell/supervisor, and
+# upstream runs it as TWO containers (command: hbbs / command: hbbr).
+# A TOS package is one container, so this package uses the s6 image
+# rustdesk/rustdesk-server-s6, built by the same upstream workflow
+# from the same repository.
+# ENTRYPOINT (design B, see research §4): the stock s6 /init is NOT
+# used. Stock s6 always runs "hbbs -r $RELAY" with the image default
+# RELAY=relay.example.com, which tells clients a wrong relay address,
+# and its services hard-code "cd /data" so a root-owned /data (review
+# lab, D18) cannot fall back to a live dir. Instead this inline
+# wrapper starts hbbs and hbbr directly as uid 1000: it probes /data
+# writability with touch and falls back to /tmp/rustdesk-live,
+# importing readable id_ed25519 / id_ed25519.pub / db_v2.sqlite3
+# first (Haven D18 pattern), cds into the data dir (key pair and DB
+# are created there), and does NOT pass -r, so clients derive the
+# relay automatically (same host, standard port 21117, per upstream
+# docs). If either service dies the wrapper exits and Docker
+# restarts the container. s6's per-service auto-restart is replaced
+# by container-level restart.
+# PORTS: 19654 -> 21116 TCP+UDP (ID server, the main port), 21115 ->
+# 21115 TCP (NAT type test), 21117 -> 21117 TCP (relay). The web
+# client ports 21118/21119 are NOT published (upstream docs: close
+# them if you do not use the web client). There is no web UI: use a
+# RustDesk client and set the ID server, relay server and the public
+# key from id_ed25519.pub in the app data folder.
+# AUTH: no fixed default credential. hbbs generates an Ed25519 key
+# pair on first start (id_ed25519 / id_ed25519.pub in the data dir)
+# and keeps it across restarts. Relay key validation is off by
+# upstream default (ENCRYPTED_ONLY=0); set ENCRYPTED_ONLY=1 to pass
+# "-k _" to both services. Anyone who can reach the ports can
+# register an ID or use the relay, so keep it on a trusted LAN.
+# TELEMETRY: hbbs posts OS / OS version / architecture / device
+# fingerprint to https://api.rustdesk.com/version/latest once a day
+# to check for a new version (no way to disable it in 1.1.16). No
+# other telemetry. See the .lang for the full disclosure.
+# Non-root (1000:1000). No /proc or /sys needed, no privileged mode,
+# no host network. Image is about 11 MB per arch.
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: rustdesk/rustdesk-server-s6:1.1.16
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__:/data
+    ports:
+      - "19654:21116"
+      - "19654:21116/udp"
+      - "21115:21115"
+      - "21117:21117"
+    environment:
+      - ENCRYPTED_ONLY=0
+      - TZ=UTC
+    entrypoint: ["/bin/sh", "-c", "set -eu; export HOME=/tmp; DATA_DIR=/data; if touch /data/.wprobe 2>/dev/null; then rm -f /data/.wprobe; else DATA_DIR=/tmp/rustdesk-live; mkdir -p \"$$DATA_DIR\"; for f in id_ed25519 id_ed25519.pub db_v2.sqlite3; do if [ -r \"/data/$$f\" ] && [ ! -f \"$$DATA_DIR/$$f\" ]; then cp \"/data/$$f\" \"$$DATA_DIR/$$f\" 2>/dev/null || true; fi; done; chmod -R u+w \"$$DATA_DIR\"; fi; cd \"$$DATA_DIR\"; PARAMS=\"\"; if [ \"$${ENCRYPTED_ONLY:-0}\" = \"1\" ]; then PARAMS=\"-k _\"; fi; trap 'kill $$HBBR_PID $$HBBS_PID 2>/dev/null; exit 0' TERM INT; /usr/bin/hbbr $$PARAMS & HBBR_PID=$$!; /usr/bin/hbbs $$PARAMS & HBBS_PID=$$!; while kill -0 \"$$HBBR_PID\" 2>/dev/null && kill -0 \"$$HBBS_PID\" 2>/dev/null; do sleep 5; done; kill \"$$HBBR_PID\" \"$$HBBS_PID\" 2>/dev/null || true; exit 1"]
+    healthcheck:
+      test: ["CMD", "sh", "-c", "nc -z 127.0.0.1 21116 && nc -z 127.0.0.1 21117"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19654
+    protocol: http
